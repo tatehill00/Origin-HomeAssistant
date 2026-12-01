@@ -16,7 +16,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -83,6 +84,14 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@contextmanager
+def _logged_failures() -> Iterator[None]:
+    try:
+        yield
+    except (OriginEnergyApiError, aiohttp.ClientError, TimeoutError) as err:
+        _LOGGER.warning("Origin Energy request failed: %s", err)
 
 type OriginEnergyConfigEntry = ConfigEntry["OriginEnergyCoordinator"]
 
@@ -306,7 +315,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         )
 
         # 1. Electricity service & tariff rates
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             services = await api.async_get_services(self.service_type)
             service = pick_service(services, self.agreement_id)
             if service:
@@ -346,7 +355,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                         )
 
         # 2. Account billing balance & dates
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             accounts = await api.async_get_accounts()
             if accounts:
                 acct = next(
@@ -373,7 +382,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     summary.due_date = first_due.get("dueDate")
 
         # 3. Current billing cycle / monthly usage & cost
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             billing_usage = await api.async_get_usage(
                 self.agreement_id,
                 now - timedelta(days=90),
@@ -470,7 +479,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         active_supply = summary.standing_charge_dollars or 0.0
 
         # 4. Yesterday's Usage & Cost + Current Billing Period Daily Rollup & Projection
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             period_start_dt = parse_api_datetime(summary.billing_period_start)
             lookback_start = (
                 min(period_start_dt, now - timedelta(days=7))
@@ -569,7 +578,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                             )
 
         # 5. Embedded Hot Water (Water usage) service if present on the account
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             hw_services = await api.async_get_services("EMBEDDED_HOT_WATER")
             hw = pick_service(hw_services)
             if hw:
@@ -617,7 +626,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                             )
 
         # 6. Gas service if present on the account
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             gas_services = await api.async_get_services("GAS")
             gas = pick_service(gas_services)
             if gas:
@@ -874,14 +883,14 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         """Import Hot Water (L) and Gas (kWh) external statistics for the HA Energy Dashboard."""
         # 1. Hot Water external statistics from meter readings
         if self.summary.hot_water_agreement_id:
-            with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+            with _logged_failures():
                 await self._async_import_hot_water_statistics(
                     api, self.summary.hot_water_agreement_id
                 )
 
         # 2. Gas external statistics if a GAS agreement exists
         if self.summary.gas_agreement_id:
-            with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+            with _logged_failures():
                 await self._async_import_gas_statistics(
                     api, self.summary.gas_agreement_id
                 )
