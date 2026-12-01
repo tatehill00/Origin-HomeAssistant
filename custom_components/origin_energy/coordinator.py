@@ -146,6 +146,7 @@ class OriginEnergyData:
 
     last_updated: datetime
     summary: AccountSummary = field(default_factory=AccountSummary)
+    latest_usage_at: datetime | None = None
 
 
 @dataclass
@@ -194,6 +195,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         self.summary: AccountSummary = AccountSummary()
         self._last_options: dict[str, Any] = dict(config_entry.options)
         self._band_metadata: dict[str, StatisticMetaData] = {}
+        self._latest_usage_at: datetime | None = None
 
     def async_adopt_options(self) -> bool:
         """Take up newly-configured options (poll interval or tariff overrides). True if changed."""
@@ -276,7 +278,11 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         else:
             self._start_backfill()
 
-        return OriginEnergyData(last_updated=dt_util.utcnow(), summary=summary)
+        return OriginEnergyData(
+            last_updated=dt_util.utcnow(),
+            summary=summary,
+            latest_usage_at=self._latest_usage_at,
+        )
 
     # ------------------------------------------------------------------
     # Tariff, Billing Cycle, Projections, Yesterday, & Water/Gas Summary
@@ -1121,6 +1127,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
 
             window_start = window_end
 
+        if cursor.last_start is not None:
+            self._latest_usage_at = cursor.last_start
         return cursor
 
     def _build_statistics(

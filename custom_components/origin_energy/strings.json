@@ -86,6 +86,9 @@
       "solar_feed_in_tariff": {
         "name": "Solar feed-in tariff"
       },
+      "latest_usage": {
+        "name": "Latest usage data"
+      },
       "current_import_rate": {
         "name": "Current import rate"
       },

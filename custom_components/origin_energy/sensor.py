@@ -102,6 +102,13 @@ SENSORS: tuple[OriginEnergySensorDescription, ...] = (
         value_fn=lambda data: data.last_updated,
     ),
     OriginEnergySensorDescription(
+        key="latest_usage",
+        translation_key="latest_usage",
+        name="Latest usage data",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda data: data.latest_usage_at,
+    ),
+    OriginEnergySensorDescription(
         key="yesterday_usage",
         translation_key="yesterday_usage",
         name="Yesterday electricity usage",
