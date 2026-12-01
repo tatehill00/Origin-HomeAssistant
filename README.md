@@ -8,6 +8,7 @@ A custom Home Assistant integration for **Origin Energy (Australia)** that pulls
    - Automatically imports hourly (or daily) **electricity consumption (`kWh`)** and **cost (`$`)** directly into Home Assistant's Recorder external statistics (`origin_energy:<agreement>_energy_consumption` and `origin_energy:<agreement>_energy_cost`).
    - Supports both standard retail (`ELECTRICITY`) and embedded network (`EMBEDDED_ELECTRICITY`) accounts.
    - Automatically imports **Solar feed-in export (`kWh`) & earnings (`$`)**, **Hot Water consumption (`L`)**, and **Gas consumption (`kWh`) & cost (`$`)** into external statistics when present on your account.
+   - On time-of-use plans, also writes **per-band** consumption, cost, export and earnings (for example `_energy_consumption_peak`, `_energy_cost_offpeak`) and a `_energy_supply_cost` series, split by the rate window covering each hour.
    - Performs an automatic background backfill up to 2 years (or `service.validFrom`) on first setup, plus a 5-day rolling overlap window on every poll to capture late meter revisions.
 
 2. **Live Tariff, Billing Cycle, Projection, Yesterday, & Water/Gas Sensors**
@@ -25,6 +26,8 @@ A custom Home Assistant integration for **Origin Energy (Australia)** that pulls
    - `sensor.origin_energy_hot_water_meter_reading` (`L` cumulative meter reading and tariff rates when an `EMBEDDED_HOT_WATER` service is present)
    - `sensor.origin_energy_hot_water_billing_cycle_cost` (`$` hot water charges in the current billing cycle)
    - `sensor.origin_energy_billing_cycle_gas_usage` (`MJ` gas usage in the current billing cycle when a `GAS` service is present)
+   - `sensor.origin_energy_current_import_rate` and `sensor.origin_energy_current_export_credit` (`$/kWh` rate in force now, from the time-of-use windows, with the current `band` as an attribute; created on plans that return windows)
+   - `sensor.origin_energy_latest_usage_data` (timestamp of the newest hour of usage imported)
    - `sensor.origin_energy_last_update` (timestamp of last successful poll)
 
 3. **Action Buttons, Tariff Overrides, & Diagnostics**
@@ -75,6 +78,13 @@ What `login_helper.py` does automatically in Home Assistant:
 In **Settings → Dashboards → Energy → Electricity grid**, add:
 - **Grid consumption:** `Origin Energy consumption` (`origin_energy:<agreement_id>_energy_consumption`)
 - **Use an entity tracking the total costs:** `Origin Energy cost` (`origin_energy:<agreement_id>_energy_cost`)
+
+On a time-of-use plan, add one grid connection per band instead, each pairing that band's series:
+- **Grid consumption:** `Origin Energy consumption (peak)` with **Use an entity tracking the total costs** `Origin Energy cost (peak)`
+- **Return to grid:** `Origin Energy solar export (peak)` with **Use an entity tracking the total compensation** `Origin Energy solar earnings (peak)`
+- Repeat for each other band (for example `offpeak`).
+
+Add either the total series or the per-band series, not both, or the dashboard counts the energy twice. The per-band cost series exclude the standing charge, which is in `Origin Energy supply cost` and in the total cost series. Existing installs fill the per-band series from the last five days; run the **Re-run history backfill** button to populate the full history.
 
 ## Local Testing
 
