@@ -306,7 +306,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     val = rate.get("rateIncludingTax")
                     if val is None:
                         continue
-                    dollars = round(float(val) * 0.01, 4) if float(val) > 2.0 else round(float(val), 4)
+                    dollars = round(float(val) * 0.01, 4)
                     if band == "STANDING_CHARGE" and summary.standing_charge_dollars is None:
                         summary.standing_charge_dollars = dollars
                     elif "EXPORT" in band or "FEED" in band or "SOLAR" in band:
