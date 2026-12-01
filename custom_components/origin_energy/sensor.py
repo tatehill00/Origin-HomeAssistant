@@ -14,9 +14,11 @@ from homeassistant.components.sensor import (
 from homeassistant.const import CURRENCY_DOLLAR, UnitOfEnergy, UnitOfTime, UnitOfVolume
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
-from .api import AccountSummary
+from .api import AccountSummary, rate_at
 from .const import DOMAIN
 from .coordinator import OriginEnergyConfigEntry, OriginEnergyCoordinator, OriginEnergyData
 
@@ -28,6 +30,7 @@ class OriginEnergySensorDescription(SensorEntityDescription):
     value_fn: Callable[[OriginEnergyData], Any]
     attributes_fn: Callable[[AccountSummary], dict[str, Any]] | None = None
     exists_fn: Callable[[AccountSummary], bool] = lambda _: True
+    time_of_use: bool = False
 
 
 def _primary_usage_rate(summary: AccountSummary) -> float | None:
@@ -42,6 +45,7 @@ def _tariff_attributes(summary: AccountSummary) -> dict[str, Any]:
         "standing_charge_dollars_per_day": summary.standing_charge_dollars,
         "solar_feed_in_rate_dollars_per_kwh": summary.solar_feed_in_rate_dollars,
         "rates": summary.usage_rates,
+        "feed_in_rates": summary.feed_in_rates,
     }
 
 
@@ -98,6 +102,13 @@ SENSORS: tuple[OriginEnergySensorDescription, ...] = (
         value_fn=lambda data: data.last_updated,
     ),
     OriginEnergySensorDescription(
+        key="latest_usage",
+        translation_key="latest_usage",
+        name="Latest usage data",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda data: data.latest_usage_at,
+    ),
+    OriginEnergySensorDescription(
         key="yesterday_usage",
         translation_key="yesterday_usage",
         name="Yesterday electricity usage",
@@ -146,7 +157,6 @@ SENSORS: tuple[OriginEnergySensorDescription, ...] = (
         translation_key="projected_bill_cost",
         name="Projected bill cost",
         device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=CURRENCY_DOLLAR,
         suggested_display_precision=2,
         value_fn=lambda data: data.summary.projected_bill_cost_dollars,
@@ -175,7 +185,6 @@ SENSORS: tuple[OriginEnergySensorDescription, ...] = (
         translation_key="account_balance",
         name="Account balance",
         device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=CURRENCY_DOLLAR,
         suggested_display_precision=2,
         value_fn=lambda data: data.summary.balance_dollars,
@@ -196,7 +205,6 @@ SENSORS: tuple[OriginEnergySensorDescription, ...] = (
         translation_key="daily_supply_charge",
         name="Daily supply charge",
         device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=CURRENCY_DOLLAR,
         suggested_display_precision=4,
         value_fn=lambda data: data.summary.standing_charge_dollars,
@@ -214,6 +222,30 @@ SENSORS: tuple[OriginEnergySensorDescription, ...] = (
         exists_fn=lambda summary: (
             summary.has_solar_export or summary.solar_feed_in_rate_dollars is not None
         ),
+    ),
+    OriginEnergySensorDescription(
+        key="current_import_rate",
+        translation_key="current_import_rate",
+        name="Current import rate",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=f"{CURRENCY_DOLLAR}/{UnitOfEnergy.KILO_WATT_HOUR}",
+        suggested_display_precision=4,
+        value_fn=lambda data: data.summary.usage_rates,
+        attributes_fn=_tariff_attributes,
+        exists_fn=lambda summary: any(rate.get("windows") for rate in summary.usage_rates),
+        time_of_use=True,
+    ),
+    OriginEnergySensorDescription(
+        key="current_export_credit",
+        translation_key="current_export_credit",
+        name="Current export credit",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=f"{CURRENCY_DOLLAR}/{UnitOfEnergy.KILO_WATT_HOUR}",
+        suggested_display_precision=4,
+        value_fn=lambda data: data.summary.feed_in_rates,
+        attributes_fn=_tariff_attributes,
+        exists_fn=lambda summary: any(rate.get("windows") for rate in summary.feed_in_rates),
+        time_of_use=True,
     ),
     OriginEnergySensorDescription(
         key="hot_water_usage",
@@ -263,7 +295,9 @@ async def async_setup_entry(
     summary = coordinator.data.summary if coordinator.data else AccountSummary()
 
     entities = [
-        OriginEnergySensor(coordinator, description)
+        (OriginEnergyTimeOfUseSensor if description.time_of_use else OriginEnergySensor)(
+            coordinator, description
+        )
         for description in SENSORS
         if description.exists_fn(summary)
     ]
@@ -307,3 +341,34 @@ class OriginEnergySensor(
         ):
             return None
         return self.entity_description.attributes_fn(self.coordinator.data.summary)
+
+
+class OriginEnergyTimeOfUseSensor(OriginEnergySensor):
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_track_time_change(
+                self.hass, self._async_window_tick, minute=(0, 30), second=0
+            )
+        )
+
+    async def _async_window_tick(self, _now) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> Any:
+        if self.coordinator.data is None:
+            return None
+        rate = self._current_rate()
+        return rate["rate_dollars_per_kwh"] if rate else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.coordinator.data is None:
+            return None
+        rate = self._current_rate()
+        return {"band": rate["time_of_day"].lower() if rate else None}
+
+    def _current_rate(self) -> dict[str, Any] | None:
+        rates = self.entity_description.value_fn(self.coordinator.data)
+        return rate_at(rates, dt_util.now(self.coordinator.timezone))

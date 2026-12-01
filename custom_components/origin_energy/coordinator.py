@@ -16,7 +16,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -49,9 +50,13 @@ from .api import (
     OriginEnergyApiError,
     UsageWindow,
     chunk_days,
+    has_export_register,
     parse_api_datetime,
+    parse_time_windows,
+    pick_account,
     pick_service,
     pick_time_unit,
+    rate_at,
 )
 from .auth import (
     OriginEnergyAuthError,
@@ -82,6 +87,14 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+@contextmanager
+def _logged_failures() -> Iterator[None]:
+    try:
+        yield
+    except (OriginEnergyApiError, aiohttp.ClientError, TimeoutError) as err:
+        _LOGGER.warning("Origin Energy request failed: %s", err)
+
 type OriginEnergyConfigEntry = ConfigEntry["OriginEnergyCoordinator"]
 
 # Unit conversions to kWh (including MJ for Australian Gas meters: 1 MJ = 1/3.6 kWh)
@@ -91,12 +104,14 @@ ENERGY_TO_KWH = {
     "MEGAWATT_HOUR": 1000.0,
     "MEGAJOULE": 1.0 / 3.6,
     "MJ": 1.0 / 3.6,
+    "JOULE": 1.0 / 3_600_000,
 }
 ENERGY_TO_MJ = {
     "MEGAJOULE": 1.0,
     "MJ": 1.0,
     "KILOWATT_HOUR": 3.6,
     "WATT_HOUR": 0.0036,
+    "JOULE": 1.0 / 1_000_000,
 }
 WATER_TO_LITERS = {
     "LITRE": 1.0,
@@ -144,6 +159,7 @@ class OriginEnergyData:
 
     last_updated: datetime
     summary: AccountSummary = field(default_factory=AccountSummary)
+    latest_usage_at: datetime | None = None
 
 
 @dataclass
@@ -156,6 +172,7 @@ class _ImportCursor:
     earnings_sum: float = 0.0
     last_start: datetime | None = None
     written: int = 0
+    band_sums: dict[str, float] = field(default_factory=dict)
 
 
 class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
@@ -190,6 +207,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         self._token_expires_at: datetime | None = None
         self.summary: AccountSummary = AccountSummary()
         self._last_options: dict[str, Any] = dict(config_entry.options)
+        self._band_metadata: dict[str, StatisticMetaData] = {}
+        self._latest_usage_at: datetime | None = None
 
     def async_adopt_options(self) -> bool:
         """Take up newly-configured options (poll interval or tariff overrides). True if changed."""
@@ -272,7 +291,11 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         else:
             self._start_backfill()
 
-        return OriginEnergyData(last_updated=dt_util.utcnow(), summary=summary)
+        return OriginEnergyData(
+            last_updated=dt_util.utcnow(),
+            summary=summary,
+            latest_usage_at=self._latest_usage_at,
+        )
 
     # ------------------------------------------------------------------
     # Tariff, Billing Cycle, Projections, Yesterday, & Water/Gas Summary
@@ -294,23 +317,33 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         )
 
         # 1. Electricity service & tariff rates
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             services = await api.async_get_services(self.service_type)
             service = pick_service(services, self.agreement_id)
             if service:
                 product = service.get("product") or {}
                 summary.plan_name = product.get("name") or product.get("description")
+                if has_export_register(service):
+                    summary.has_solar_export = True
                 rates = product.get("rates") or []
                 for rate in rates:
                     band = (rate.get("bandCategory") or "").upper()
                     val = rate.get("rateIncludingTax")
                     if val is None:
                         continue
-                    dollars = round(float(val) * 0.01, 4) if float(val) > 2.0 else round(float(val), 4)
+                    dollars = round(float(val) * 0.01, 4)
                     if band == "STANDING_CHARGE" and summary.standing_charge_dollars is None:
                         summary.standing_charge_dollars = dollars
-                    elif "EXPORT" in band or "FEED" in band or "SOLAR" in band:
-                        summary.solar_feed_in_rate_dollars = dollars
+                    elif "EXPORT" in band or "FEED" in band or "SOLAR" in band or band == "GENERATION_CREDIT":
+                        summary.solar_feed_in_rate_dollars = abs(dollars)
+                        summary.feed_in_rates.append(
+                            {
+                                "time_of_day": rate.get("timeOfDay") or "ALLDAY",
+                                "description": rate.get("description") or rate.get("chargeDescription"),
+                                "rate_dollars_per_kwh": abs(dollars),
+                                "windows": parse_time_windows(rate),
+                            }
+                        )
                     elif band == "CONSUMPTION_CHARGE":
                         summary.usage_rates.append(
                             {
@@ -321,17 +354,15 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                                 "network_tariff_code": rate.get("networkTariffCode"),
                                 "step_start": rate.get("stepStart"),
                                 "step_end": rate.get("stepEnd"),
+                                "windows": parse_time_windows(rate),
                             }
                         )
 
         # 2. Account billing balance & dates
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             accounts = await api.async_get_accounts()
             if accounts:
-                acct = next(
-                    (a for a in accounts if a.get("nextBillDate") and a.get("balance")),
-                    next((a for a in accounts if a.get("nextBillDate")), accounts[0]),
-                )
+                acct = pick_account(accounts, self.agreement_id)
                 summary.account_number = acct.get("accountNumber")
                 if acct.get("balance") is not None:
                     summary.balance_dollars = round(float(acct["balance"]) * 0.01, 2)
@@ -352,7 +383,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     summary.due_date = first_due.get("dueDate")
 
         # 3. Current billing cycle / monthly usage & cost
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             billing_usage = await api.async_get_usage(
                 self.agreement_id,
                 now - timedelta(days=90),
@@ -449,7 +480,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         active_supply = summary.standing_charge_dollars or 0.0
 
         # 4. Yesterday's Usage & Cost + Current Billing Period Daily Rollup & Projection
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             period_start_dt = parse_api_datetime(summary.billing_period_start)
             lookback_start = (
                 min(period_start_dt, now - timedelta(days=7))
@@ -548,7 +579,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                             )
 
         # 5. Embedded Hot Water (Water usage) service if present on the account
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             hw_services = await api.async_get_services("EMBEDDED_HOT_WATER")
             hw = pick_service(hw_services)
             if hw:
@@ -596,7 +627,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                             )
 
         # 6. Gas service if present on the account
-        with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+        with _logged_failures():
             gas_services = await api.async_get_services("GAS")
             gas = pick_service(gas_services)
             if gas:
@@ -736,7 +767,49 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             )
             start = last_point
 
+        cursor.band_sums = await self._async_band_sums(
+            start if cursor.last_start is None else start + timedelta(seconds=1)
+        )
         await self._async_import(start, end, cursor)
+
+    def _band_statistic_ids(self) -> set[str]:
+        ids: set[str] = set()
+        if self.time_unit != "HOURLY":
+            return ids
+        ids.add(self._band_statistic_id("supply_cost"))
+        for rate in self.summary.usage_rates:
+            if rate.get("windows"):
+                ids.add(self._band_statistic_id("consumption", rate["time_of_day"]))
+                ids.add(self._band_statistic_id("cost", rate["time_of_day"]))
+        for rate in self.summary.feed_in_rates:
+            if rate.get("windows"):
+                ids.add(self._band_statistic_id("export", rate["time_of_day"]))
+                ids.add(self._band_statistic_id("earnings", rate["time_of_day"]))
+        return ids
+
+    def _band_statistic_id(self, kind: str, band: str | None = None) -> str:
+        suffix = f"_{statistic_slug(band)}" if band else ""
+        return f"{DOMAIN}:{statistic_slug(self.agreement_id)}_energy_{kind}{suffix}"
+
+    async def _async_band_sums(self, until: datetime) -> dict[str, float]:
+        ids = self._band_statistic_ids()
+        if not ids:
+            return {}
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            until - timedelta(days=BASELINE_LOOKBACK_DAYS),
+            until,
+            ids,
+            "hour",
+            None,
+            {"sum"},
+        )
+        return {
+            statistic_id: float(entries[-1]["sum"])
+            for statistic_id, entries in rows.items()
+            if entries
+        }
 
     async def _async_baseline_cursor(self, start: datetime) -> _ImportCursor | None:
         stat_ids = {
@@ -811,14 +884,14 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         """Import Hot Water (L) and Gas (kWh) external statistics for the HA Energy Dashboard."""
         # 1. Hot Water external statistics from meter readings
         if self.summary.hot_water_agreement_id:
-            with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+            with _logged_failures():
                 await self._async_import_hot_water_statistics(
                     api, self.summary.hot_water_agreement_id
                 )
 
         # 2. Gas external statistics if a GAS agreement exists
         if self.summary.gas_agreement_id:
-            with suppress(OriginEnergyApiError, aiohttp.ClientError, TimeoutError):
+            with _logged_failures():
                 await self._async_import_gas_statistics(
                     api, self.summary.gas_agreement_id
                 )
@@ -895,7 +968,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         if not gas:
             return
 
-        granularity = pick_time_unit(gas.get("availableUsageTimeUnits"))
+        available = gas.get("availableUsageTimeUnits") or []
+        granularity = pick_time_unit(available)
+        if granularity not in available:
+            return
         now = dt_util.now(self.timezone)
         valid_from = parse_api_datetime(gas.get("validFrom"))
         start = max(
@@ -1044,6 +1120,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 cost_stats,
                 export_stats,
                 earnings_stats,
+                band_stats,
             ) = self._build_statistics(result, cursor)
             if consumption_stats:
                 async_add_external_statistics(
@@ -1058,9 +1135,15 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 async_add_external_statistics(
                     self.hass, earnings_metadata, earnings_stats
                 )
+            for statistic_id, stats in band_stats.items():
+                async_add_external_statistics(
+                    self.hass, self._band_metadata[statistic_id], stats
+                )
 
             window_start = window_end
 
+        if cursor.last_start is not None:
+            self._latest_usage_at = cursor.last_start
         return cursor
 
     def _build_statistics(
@@ -1070,6 +1153,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         list[StatisticData],
         list[StatisticData],
         list[StatisticData],
+        dict[str, list[StatisticData]],
     ]:
         energy_scale = _scale(
             ENERGY_TO_KWH, result.consumption_unit, "WATT_HOUR", "energy"
@@ -1080,6 +1164,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         cost_stats: list[StatisticData] = []
         export_stats: list[StatisticData] = []
         earnings_stats: list[StatisticData] = []
+        band_stats: dict[str, list[StatisticData]] = {}
 
         usable: list[tuple[datetime, dict[str, Any]]] = []
         for point in result.points:
@@ -1099,6 +1184,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         for start, point in usable:
             if cursor.last_start is not None and start <= cursor.last_start:
                 continue
+            if (
+                self.time_unit == "HOURLY"
+                and point.get("supplyCost") is None
+                and start == usable[-1][0]
+            ):
+                break
 
             consumption_kwh = (point.get("totalConsumedEnergy") or 0) * energy_scale
             if point.get("totalCost") is not None:
@@ -1152,7 +1243,91 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     )
                 )
 
-        return consumption_stats, cost_stats, export_stats, earnings_stats
+            if self.time_unit == "HOURLY":
+                if point.get("supplyCost") is not None:
+                    self._add_band_point(
+                        band_stats,
+                        cursor,
+                        "supply_cost",
+                        None,
+                        start,
+                        point["supplyCost"] * cost_scale,
+                    )
+                local_start = start.astimezone(self.timezone)
+                import_band = rate_at(self.summary.usage_rates, local_start)
+                if import_band and import_band.get("windows"):
+                    band = import_band["time_of_day"]
+                    self._add_band_point(
+                        band_stats, cursor, "consumption", band, start, consumption_kwh
+                    )
+                    if point.get("usageCost") is not None:
+                        self._add_band_point(
+                            band_stats,
+                            cursor,
+                            "cost",
+                            band,
+                            start,
+                            point["usageCost"] * cost_scale,
+                        )
+                export_band = rate_at(self.summary.feed_in_rates, local_start)
+                if (
+                    export_band
+                    and export_band.get("windows")
+                    and point.get("totalFeedInEnergy") is not None
+                ):
+                    band = export_band["time_of_day"]
+                    self._add_band_point(
+                        band_stats,
+                        cursor,
+                        "export",
+                        band,
+                        start,
+                        abs(float(point["totalFeedInEnergy"])) * energy_scale,
+                    )
+                    if point.get("totalEarnings") is not None:
+                        self._add_band_point(
+                            band_stats,
+                            cursor,
+                            "earnings",
+                            band,
+                            start,
+                            abs(float(point["totalEarnings"])) * cost_scale,
+                        )
+
+        return consumption_stats, cost_stats, export_stats, earnings_stats, band_stats
+
+    def _add_band_point(
+        self,
+        band_stats: dict[str, list[StatisticData]],
+        cursor: _ImportCursor,
+        kind: str,
+        band: str | None,
+        start: datetime,
+        value: float,
+    ) -> None:
+        statistic_id = self._band_statistic_id(kind, band)
+        if statistic_id not in self._band_metadata:
+            is_energy = kind in ("consumption", "export")
+            label = {
+                "consumption": "consumption",
+                "cost": "cost",
+                "export": "solar export",
+                "earnings": "solar earnings",
+                "supply_cost": "supply cost",
+            }[kind]
+            self._band_metadata[statistic_id] = StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                name=f"Origin Energy {label}" + (f" ({band.lower()})" if band else ""),
+                source=DOMAIN,
+                statistic_id=statistic_id,
+                unit_class=EnergyConverter.UNIT_CLASS if is_energy else None,
+                unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR if is_energy else None,
+            )
+        cursor.band_sums[statistic_id] = cursor.band_sums.get(statistic_id, 0.0) + value
+        band_stats.setdefault(statistic_id, []).append(
+            StatisticData(start=start, state=value, sum=cursor.band_sums[statistic_id])
+        )
 
 
 def _scale(

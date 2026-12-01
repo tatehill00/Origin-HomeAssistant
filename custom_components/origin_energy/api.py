@@ -54,6 +54,15 @@ query AccountDetailsQuery($type: ServiceType!) {
               stepStart
               stepEnd
               active
+              tariffPeriods {
+                tariffPeriods {
+                  timeOfUse {
+                    days
+                    startTime
+                    endTime
+                  }
+                }
+              }
             }
           }
           meterPoint {
@@ -216,6 +225,20 @@ query AccountBillingQuery {
           amount
           dueDate
         }
+        services {
+          ... on ElectricityService {
+            agreementId
+          }
+          ... on EmbeddedElectricityService {
+            agreementId
+          }
+          ... on EmbeddedHotWaterService {
+            agreementId
+          }
+          ... on GasService {
+            agreementId
+          }
+        }
         bills(first: 6) {
           edges {
             node {
@@ -370,6 +393,7 @@ class AccountSummary:
     standing_charge_dollars: float | None = None
     solar_feed_in_rate_dollars: float | None = None
     usage_rates: list[dict[str, Any]] = field(default_factory=list)
+    feed_in_rates: list[dict[str, Any]] = field(default_factory=list)
     current_cycle_usage_kwh: float | None = None
     current_cycle_cost_dollars: float | None = None
     current_cycle_supply_dollars: float | None = None
@@ -420,6 +444,31 @@ def pick_service(
     return max(pool, key=lambda s: s.get("validFrom") or "")
 
 
+def pick_account(
+    accounts: list[dict[str, Any]], agreement_id: str | None = None
+) -> dict[str, Any]:
+    """Choose the billing account that owns the agreement."""
+    for account in accounts:
+        services = account.get("services") or []
+        if any(s.get("agreementId") == agreement_id for s in services):
+            return account
+    return next(
+        (a for a in accounts if a.get("nextBillDate") and a.get("balance")),
+        next((a for a in accounts if a.get("nextBillDate")), accounts[0]),
+    )
+
+
+def has_export_register(service: dict[str, Any]) -> bool:
+    """Whether an active meter on the service measures exported energy."""
+    meters = (service.get("meterPoint") or {}).get("meters") or []
+    return any(
+        register.get("energyDirection") == "EXPORT"
+        for meter in meters
+        if meter.get("active")
+        for register in meter.get("registers") or []
+    )
+
+
 def chunk_days(time_unit: str) -> int:
     """Days per query that stay inside Origin's range limit."""
     return MAX_QUERY_DAYS.get(time_unit, DEFAULT_QUERY_DAYS)
@@ -438,6 +487,37 @@ def parse_api_datetime(value: str | None) -> datetime | None:
 def format_api_datetime(value: datetime) -> str:
     """Render an instant in UTC ISO format as expected by Origin's DateTime scalar."""
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def parse_time_windows(rate: dict[str, Any]) -> list[dict[str, Any]]:
+    windows: list[dict[str, Any]] = []
+    for lnsp in rate.get("tariffPeriods") or []:
+        for period in (lnsp or {}).get("tariffPeriods") or []:
+            for time_of_use in (period or {}).get("timeOfUse") or []:
+                start = parse_api_datetime((time_of_use or {}).get("startTime"))
+                end = parse_api_datetime((time_of_use or {}).get("endTime"))
+                if start is None or end is None:
+                    continue
+                window = {
+                    "days": time_of_use.get("days") or [],
+                    "start": start.strftime("%H:%M"),
+                    "end": end.strftime("%H:%M"),
+                }
+                if window not in windows:
+                    windows.append(window)
+    return windows
+
+
+def rate_at(rates: list[dict[str, Any]], moment: datetime) -> dict[str, Any] | None:
+    day = moment.strftime("%a").upper()
+    clock = moment.strftime("%H:%M")
+    for rate in rates:
+        for window in rate.get("windows") or []:
+            start, end = window["start"], window["end"]
+            inside = start <= clock < end if start < end else clock >= start or clock < end
+            if inside and day in window["days"]:
+                return rate
+    return next((rate for rate in rates if not rate.get("windows")), None)
 
 
 def _dig(data: Any, *path: str, default: Any = None) -> Any:
