@@ -958,7 +958,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         if not gas:
             return
 
-        granularity = pick_time_unit(gas.get("availableUsageTimeUnits"))
+        available = gas.get("availableUsageTimeUnits") or []
+        granularity = pick_time_unit(available)
+        if granularity not in available:
+            return
         now = dt_util.now(self.timezone)
         valid_from = parse_api_datetime(gas.get("validFrom"))
         start = max(
