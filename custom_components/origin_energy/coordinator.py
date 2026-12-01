@@ -50,6 +50,7 @@ from .api import (
     OriginEnergyApiError,
     UsageWindow,
     chunk_days,
+    has_export_register,
     parse_api_datetime,
     parse_time_windows,
     pick_service,
@@ -321,6 +322,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             if service:
                 product = service.get("product") or {}
                 summary.plan_name = product.get("name") or product.get("description")
+                if has_export_register(service):
+                    summary.has_solar_export = True
                 rates = product.get("rates") or []
                 for rate in rates:
                     band = (rate.get("bandCategory") or "").upper()

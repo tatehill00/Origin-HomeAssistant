@@ -430,6 +430,17 @@ def pick_service(
     return max(pool, key=lambda s: s.get("validFrom") or "")
 
 
+def has_export_register(service: dict[str, Any]) -> bool:
+    """Whether an active meter on the service measures exported energy."""
+    meters = (service.get("meterPoint") or {}).get("meters") or []
+    return any(
+        register.get("energyDirection") == "EXPORT"
+        for meter in meters
+        if meter.get("active")
+        for register in meter.get("registers") or []
+    )
+
+
 def chunk_days(time_unit: str) -> int:
     """Days per query that stay inside Origin's range limit."""
     return MAX_QUERY_DAYS.get(time_unit, DEFAULT_QUERY_DAYS)
