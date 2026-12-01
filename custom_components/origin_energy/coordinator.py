@@ -53,6 +53,7 @@ from .api import (
     parse_time_windows,
     pick_service,
     pick_time_unit,
+    rate_at,
 )
 from .auth import (
     OriginEnergyAuthError,
@@ -157,6 +158,7 @@ class _ImportCursor:
     earnings_sum: float = 0.0
     last_start: datetime | None = None
     written: int = 0
+    band_sums: dict[str, float] = field(default_factory=dict)
 
 
 class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
@@ -191,6 +193,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         self._token_expires_at: datetime | None = None
         self.summary: AccountSummary = AccountSummary()
         self._last_options: dict[str, Any] = dict(config_entry.options)
+        self._band_metadata: dict[str, StatisticMetaData] = {}
 
     def async_adopt_options(self) -> bool:
         """Take up newly-configured options (poll interval or tariff overrides). True if changed."""
@@ -746,7 +749,47 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             )
             start = last_point
 
+        cursor.band_sums = await self._async_band_sums(
+            start if cursor.last_start is None else start + timedelta(seconds=1)
+        )
         await self._async_import(start, end, cursor)
+
+    def _band_statistic_ids(self) -> set[str]:
+        ids: set[str] = set()
+        if self.time_unit != "HOURLY":
+            return ids
+        for rate in self.summary.usage_rates:
+            if rate.get("windows"):
+                ids.add(self._band_statistic_id("consumption", rate["time_of_day"]))
+                ids.add(self._band_statistic_id("cost", rate["time_of_day"]))
+        for rate in self.summary.feed_in_rates:
+            if rate.get("windows"):
+                ids.add(self._band_statistic_id("export", rate["time_of_day"]))
+                ids.add(self._band_statistic_id("earnings", rate["time_of_day"]))
+        return ids
+
+    def _band_statistic_id(self, kind: str, band: str) -> str:
+        return f"{DOMAIN}:{statistic_slug(self.agreement_id)}_energy_{kind}_{statistic_slug(band)}"
+
+    async def _async_band_sums(self, until: datetime) -> dict[str, float]:
+        ids = self._band_statistic_ids()
+        if not ids:
+            return {}
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            until - timedelta(days=BASELINE_LOOKBACK_DAYS),
+            until,
+            ids,
+            "hour",
+            None,
+            {"sum"},
+        )
+        return {
+            statistic_id: float(entries[-1]["sum"])
+            for statistic_id, entries in rows.items()
+            if entries
+        }
 
     async def _async_baseline_cursor(self, start: datetime) -> _ImportCursor | None:
         stat_ids = {
@@ -1054,6 +1097,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 cost_stats,
                 export_stats,
                 earnings_stats,
+                band_stats,
             ) = self._build_statistics(result, cursor)
             if consumption_stats:
                 async_add_external_statistics(
@@ -1068,6 +1112,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 async_add_external_statistics(
                     self.hass, earnings_metadata, earnings_stats
                 )
+            for statistic_id, stats in band_stats.items():
+                async_add_external_statistics(
+                    self.hass, self._band_metadata[statistic_id], stats
+                )
 
             window_start = window_end
 
@@ -1080,6 +1128,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         list[StatisticData],
         list[StatisticData],
         list[StatisticData],
+        dict[str, list[StatisticData]],
     ]:
         energy_scale = _scale(
             ENERGY_TO_KWH, result.consumption_unit, "WATT_HOUR", "energy"
@@ -1090,6 +1139,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         cost_stats: list[StatisticData] = []
         export_stats: list[StatisticData] = []
         earnings_stats: list[StatisticData] = []
+        band_stats: dict[str, list[StatisticData]] = {}
 
         usable: list[tuple[datetime, dict[str, Any]]] = []
         for point in result.points:
@@ -1162,7 +1212,81 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     )
                 )
 
-        return consumption_stats, cost_stats, export_stats, earnings_stats
+            if self.time_unit == "HOURLY":
+                local_start = start.astimezone(self.timezone)
+                import_band = rate_at(self.summary.usage_rates, local_start)
+                if import_band and import_band.get("windows"):
+                    band = import_band["time_of_day"]
+                    self._add_band_point(
+                        band_stats, cursor, "consumption", band, start, consumption_kwh
+                    )
+                    if point.get("usageCost") is not None:
+                        self._add_band_point(
+                            band_stats,
+                            cursor,
+                            "cost",
+                            band,
+                            start,
+                            point["usageCost"] * cost_scale,
+                        )
+                export_band = rate_at(self.summary.feed_in_rates, local_start)
+                if (
+                    export_band
+                    and export_band.get("windows")
+                    and point.get("totalFeedInEnergy") is not None
+                ):
+                    band = export_band["time_of_day"]
+                    self._add_band_point(
+                        band_stats,
+                        cursor,
+                        "export",
+                        band,
+                        start,
+                        abs(float(point["totalFeedInEnergy"])) * energy_scale,
+                    )
+                    if point.get("totalEarnings") is not None:
+                        self._add_band_point(
+                            band_stats,
+                            cursor,
+                            "earnings",
+                            band,
+                            start,
+                            abs(float(point["totalEarnings"])) * cost_scale,
+                        )
+
+        return consumption_stats, cost_stats, export_stats, earnings_stats, band_stats
+
+    def _add_band_point(
+        self,
+        band_stats: dict[str, list[StatisticData]],
+        cursor: _ImportCursor,
+        kind: str,
+        band: str,
+        start: datetime,
+        value: float,
+    ) -> None:
+        statistic_id = self._band_statistic_id(kind, band)
+        if statistic_id not in self._band_metadata:
+            is_energy = kind in ("consumption", "export")
+            label = {
+                "consumption": "consumption",
+                "cost": "cost",
+                "export": "solar export",
+                "earnings": "solar earnings",
+            }[kind]
+            self._band_metadata[statistic_id] = StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                name=f"Origin Energy {label} ({band.lower()})",
+                source=DOMAIN,
+                statistic_id=statistic_id,
+                unit_class=EnergyConverter.UNIT_CLASS if is_energy else None,
+                unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR if is_energy else None,
+            )
+        cursor.band_sums[statistic_id] = cursor.band_sums.get(statistic_id, 0.0) + value
+        band_stats.setdefault(statistic_id, []).append(
+            StatisticData(start=start, state=value, sum=cursor.band_sums[statistic_id])
+        )
 
 
 def _scale(
