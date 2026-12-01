@@ -93,12 +93,14 @@ ENERGY_TO_KWH = {
     "MEGAWATT_HOUR": 1000.0,
     "MEGAJOULE": 1.0 / 3.6,
     "MJ": 1.0 / 3.6,
+    "JOULE": 1.0 / 3_600_000,
 }
 ENERGY_TO_MJ = {
     "MEGAJOULE": 1.0,
     "MJ": 1.0,
     "KILOWATT_HOUR": 3.6,
     "WATT_HOUR": 0.0036,
+    "JOULE": 1.0 / 1_000_000,
 }
 WATER_TO_LITERS = {
     "LITRE": 1.0,
