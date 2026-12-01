@@ -225,6 +225,20 @@ query AccountBillingQuery {
           amount
           dueDate
         }
+        services {
+          ... on ElectricityService {
+            agreementId
+          }
+          ... on EmbeddedElectricityService {
+            agreementId
+          }
+          ... on EmbeddedHotWaterService {
+            agreementId
+          }
+          ... on GasService {
+            agreementId
+          }
+        }
         bills(first: 6) {
           edges {
             node {
@@ -428,6 +442,20 @@ def pick_service(
 
     pool = [s for s in services if s.get("active")] or services
     return max(pool, key=lambda s: s.get("validFrom") or "")
+
+
+def pick_account(
+    accounts: list[dict[str, Any]], agreement_id: str | None = None
+) -> dict[str, Any]:
+    """Choose the billing account that owns the agreement."""
+    for account in accounts:
+        services = account.get("services") or []
+        if any(s.get("agreementId") == agreement_id for s in services):
+            return account
+    return next(
+        (a for a in accounts if a.get("nextBillDate") and a.get("balance")),
+        next((a for a in accounts if a.get("nextBillDate")), accounts[0]),
+    )
 
 
 def has_export_register(service: dict[str, Any]) -> bool:

@@ -53,6 +53,7 @@ from .api import (
     has_export_register,
     parse_api_datetime,
     parse_time_windows,
+    pick_account,
     pick_service,
     pick_time_unit,
     rate_at,
@@ -361,10 +362,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         with _logged_failures():
             accounts = await api.async_get_accounts()
             if accounts:
-                acct = next(
-                    (a for a in accounts if a.get("nextBillDate") and a.get("balance")),
-                    next((a for a in accounts if a.get("nextBillDate")), accounts[0]),
-                )
+                acct = pick_account(accounts, self.agreement_id)
                 summary.account_number = acct.get("accountNumber")
                 if acct.get("balance") is not None:
                     summary.balance_dollars = round(float(acct["balance"]) * 0.01, 2)
