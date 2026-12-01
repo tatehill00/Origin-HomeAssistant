@@ -758,6 +758,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         ids: set[str] = set()
         if self.time_unit != "HOURLY":
             return ids
+        ids.add(self._band_statistic_id("supply_cost"))
         for rate in self.summary.usage_rates:
             if rate.get("windows"):
                 ids.add(self._band_statistic_id("consumption", rate["time_of_day"]))
@@ -768,8 +769,9 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 ids.add(self._band_statistic_id("earnings", rate["time_of_day"]))
         return ids
 
-    def _band_statistic_id(self, kind: str, band: str) -> str:
-        return f"{DOMAIN}:{statistic_slug(self.agreement_id)}_energy_{kind}_{statistic_slug(band)}"
+    def _band_statistic_id(self, kind: str, band: str | None = None) -> str:
+        suffix = f"_{statistic_slug(band)}" if band else ""
+        return f"{DOMAIN}:{statistic_slug(self.agreement_id)}_energy_{kind}{suffix}"
 
     async def _async_band_sums(self, until: datetime) -> dict[str, float]:
         ids = self._band_statistic_ids()
@@ -1159,6 +1161,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         for start, point in usable:
             if cursor.last_start is not None and start <= cursor.last_start:
                 continue
+            if (
+                self.time_unit == "HOURLY"
+                and point.get("supplyCost") is None
+                and start == usable[-1][0]
+            ):
+                break
 
             consumption_kwh = (point.get("totalConsumedEnergy") or 0) * energy_scale
             if point.get("totalCost") is not None:
@@ -1213,6 +1221,15 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 )
 
             if self.time_unit == "HOURLY":
+                if point.get("supplyCost") is not None:
+                    self._add_band_point(
+                        band_stats,
+                        cursor,
+                        "supply_cost",
+                        None,
+                        start,
+                        point["supplyCost"] * cost_scale,
+                    )
                 local_start = start.astimezone(self.timezone)
                 import_band = rate_at(self.summary.usage_rates, local_start)
                 if import_band and import_band.get("windows"):
@@ -1261,7 +1278,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         band_stats: dict[str, list[StatisticData]],
         cursor: _ImportCursor,
         kind: str,
-        band: str,
+        band: str | None,
         start: datetime,
         value: float,
     ) -> None:
@@ -1273,11 +1290,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 "cost": "cost",
                 "export": "solar export",
                 "earnings": "solar earnings",
+                "supply_cost": "supply cost",
             }[kind]
             self._band_metadata[statistic_id] = StatisticMetaData(
                 mean_type=StatisticMeanType.NONE,
                 has_sum=True,
-                name=f"Origin Energy {label} ({band.lower()})",
+                name=f"Origin Energy {label}" + (f" ({band.lower()})" if band else ""),
                 source=DOMAIN,
                 statistic_id=statistic_id,
                 unit_class=EnergyConverter.UNIT_CLASS if is_energy else None,
