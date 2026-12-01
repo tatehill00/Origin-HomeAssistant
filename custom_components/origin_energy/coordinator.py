@@ -309,8 +309,8 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     dollars = round(float(val) * 0.01, 4)
                     if band == "STANDING_CHARGE" and summary.standing_charge_dollars is None:
                         summary.standing_charge_dollars = dollars
-                    elif "EXPORT" in band or "FEED" in band or "SOLAR" in band:
-                        summary.solar_feed_in_rate_dollars = dollars
+                    elif "EXPORT" in band or "FEED" in band or "SOLAR" in band or band == "GENERATION_CREDIT":
+                        summary.solar_feed_in_rate_dollars = abs(dollars)
                     elif band == "CONSUMPTION_CHARGE":
                         summary.usage_rates.append(
                             {
