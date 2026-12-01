@@ -469,6 +469,18 @@ def parse_time_windows(rate: dict[str, Any]) -> list[dict[str, Any]]:
     return windows
 
 
+def rate_at(rates: list[dict[str, Any]], moment: datetime) -> dict[str, Any] | None:
+    day = moment.strftime("%a").upper()
+    clock = moment.strftime("%H:%M")
+    for rate in rates:
+        for window in rate.get("windows") or []:
+            start, end = window["start"], window["end"]
+            inside = start <= clock < end if start < end else clock >= start or clock < end
+            if inside and day in window["days"]:
+                return rate
+    return next((rate for rate in rates if not rate.get("windows")), None)
+
+
 def _dig(data: Any, *path: str, default: Any = None) -> Any:
     for key in path:
         if not isinstance(data, dict):

@@ -86,6 +86,12 @@
       "solar_feed_in_tariff": {
         "name": "Solar feed-in tariff"
       },
+      "current_import_rate": {
+        "name": "Current import rate"
+      },
+      "current_export_credit": {
+        "name": "Current export credit"
+      },
       "hot_water_usage": {
         "name": "Hot water meter reading"
       },
