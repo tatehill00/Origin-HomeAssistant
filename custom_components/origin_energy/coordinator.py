@@ -50,6 +50,7 @@ from .api import (
     UsageWindow,
     chunk_days,
     parse_api_datetime,
+    parse_time_windows,
     pick_service,
     pick_time_unit,
 )
@@ -321,6 +322,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                                 "network_tariff_code": rate.get("networkTariffCode"),
                                 "step_start": rate.get("stepStart"),
                                 "step_end": rate.get("stepEnd"),
+                                "windows": parse_time_windows(rate),
                             }
                         )
 

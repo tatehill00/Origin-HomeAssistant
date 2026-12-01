@@ -54,6 +54,15 @@ query AccountDetailsQuery($type: ServiceType!) {
               stepStart
               stepEnd
               active
+              tariffPeriods {
+                tariffPeriods {
+                  timeOfUse {
+                    days
+                    startTime
+                    endTime
+                  }
+                }
+              }
             }
           }
           meterPoint {
@@ -438,6 +447,25 @@ def parse_api_datetime(value: str | None) -> datetime | None:
 def format_api_datetime(value: datetime) -> str:
     """Render an instant in UTC ISO format as expected by Origin's DateTime scalar."""
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def parse_time_windows(rate: dict[str, Any]) -> list[dict[str, Any]]:
+    windows: list[dict[str, Any]] = []
+    for lnsp in rate.get("tariffPeriods") or []:
+        for period in (lnsp or {}).get("tariffPeriods") or []:
+            for time_of_use in (period or {}).get("timeOfUse") or []:
+                start = parse_api_datetime((time_of_use or {}).get("startTime"))
+                end = parse_api_datetime((time_of_use or {}).get("endTime"))
+                if start is None or end is None:
+                    continue
+                window = {
+                    "days": time_of_use.get("days") or [],
+                    "start": start.strftime("%H:%M"),
+                    "end": end.strftime("%H:%M"),
+                }
+                if window not in windows:
+                    windows.append(window)
+    return windows
 
 
 def _dig(data: Any, *path: str, default: Any = None) -> Any:
