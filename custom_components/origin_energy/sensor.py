@@ -42,6 +42,7 @@ def _tariff_attributes(summary: AccountSummary) -> dict[str, Any]:
         "standing_charge_dollars_per_day": summary.standing_charge_dollars,
         "solar_feed_in_rate_dollars_per_kwh": summary.solar_feed_in_rate_dollars,
         "rates": summary.usage_rates,
+        "feed_in_rates": summary.feed_in_rates,
     }
 
 

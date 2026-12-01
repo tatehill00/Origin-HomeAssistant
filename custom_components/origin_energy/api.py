@@ -379,6 +379,7 @@ class AccountSummary:
     standing_charge_dollars: float | None = None
     solar_feed_in_rate_dollars: float | None = None
     usage_rates: list[dict[str, Any]] = field(default_factory=list)
+    feed_in_rates: list[dict[str, Any]] = field(default_factory=list)
     current_cycle_usage_kwh: float | None = None
     current_cycle_cost_dollars: float | None = None
     current_cycle_supply_dollars: float | None = None

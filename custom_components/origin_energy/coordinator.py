@@ -312,6 +312,14 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                         summary.standing_charge_dollars = dollars
                     elif "EXPORT" in band or "FEED" in band or "SOLAR" in band or band == "GENERATION_CREDIT":
                         summary.solar_feed_in_rate_dollars = abs(dollars)
+                        summary.feed_in_rates.append(
+                            {
+                                "time_of_day": rate.get("timeOfDay") or "ALLDAY",
+                                "description": rate.get("description") or rate.get("chargeDescription"),
+                                "rate_dollars_per_kwh": abs(dollars),
+                                "windows": parse_time_windows(rate),
+                            }
+                        )
                     elif band == "CONSUMPTION_CHARGE":
                         summary.usage_rates.append(
                             {
